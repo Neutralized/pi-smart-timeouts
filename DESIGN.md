@@ -217,6 +217,7 @@ disposed, SIGTERMs every live process group (jobs and foreground commands), SIGK
 
 Positive imperatives, one meaning per sentence, no reasons. Guidelines added to Pi's:
 
+- `Leave the bash timeout at its default, or set it to the time you expect the command to take.`
 - `Set run_in_background on bash for servers, watchers and other commands that run until stopped.`
 - `End your turn to wait for a background job.`
 - `Kill a background job with job_kill as soon as you no longer need its result.`

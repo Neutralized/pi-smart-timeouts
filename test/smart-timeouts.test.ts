@@ -437,6 +437,7 @@ describe("Pi compatibility", () => {
 			assert.match(bash.description, /default 120, maximum 600/);
 			assert.equal(bash.promptSnippet, pi.promptSnippet);
 			for (const guideline of pi.promptGuidelines ?? []) assert.ok(bash.promptGuidelines?.includes(guideline));
+			assert.ok(bash.promptGuidelines?.includes("Leave the bash timeout at its default, or set it to the time you expect the command to take."));
 			for (const key of Object.keys(pi.outputSchema.properties)) assert.ok(key in bash.outputSchema.properties);
 		} finally {
 			await h.close();

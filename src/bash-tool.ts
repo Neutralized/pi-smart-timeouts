@@ -22,6 +22,7 @@ import { formatSeconds } from "./text.ts";
 const PI_TIMEOUT_SENTENCE = "Optionally provide a timeout in seconds.";
 
 export const BASH_GUIDELINES = [
+	"Leave the bash timeout at its default, or set it to the time you expect the command to take.",
 	"Set run_in_background on bash for servers, watchers and other commands that run until stopped.",
 	"End your turn to wait for a background job.",
 	"Kill a background job with job_kill as soon as you no longer need its result.",

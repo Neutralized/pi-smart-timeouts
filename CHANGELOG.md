@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.1] - 2026-12-04
+
+### Added
+
+- Prompt guideline on `bash`: leave the timeout at its default or set it to the expected run time, so a long command reports back early instead of blocking up to the 600 s cap.
+
 ## [0.1.0] - 2026-11-24
 
 ### Added
