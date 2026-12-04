@@ -3,11 +3,21 @@
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Job, JobManager } from "./jobs.ts";
-import { commandSummary, fileSize, formatDuration, formatExit, readFromOffset, readTail } from "./text.ts";
+import {
+	commandSummary,
+	fileSize,
+	formatDuration,
+	formatExit,
+	formatSeconds,
+	readFromOffset,
+	readTail,
+} from "./text.ts";
 
 export const KILL_GRACE_MS = 2000;
 export const EXIT_TAIL_LINES = 20;
 export const EXIT_TAIL_BYTES = 4096;
+export const PROGRESS_TAIL_LINES = 5;
+export const PROGRESS_TAIL_BYTES = 1024;
 const DEFAULT_OUTPUT_LINES = 100;
 
 export interface JobToolDeps {
@@ -45,6 +55,30 @@ export function exitMessage(job: Job): string {
 		outputFileLine(job),
 		tailBlock(job, EXIT_TAIL_LINES, EXIT_TAIL_BYTES),
 	].join("\n");
+}
+
+export interface ProgressPoint {
+	/** Whether the model has seen a progress message of the job; otherwise output counts from the bash result. */
+	sinceProgress: boolean;
+	/** Job age the message stands for, in seconds. */
+	ageS: number;
+	/** The message at the job's timeout. */
+	final: boolean;
+	/** Output bytes since the bash result or the last progress message the model saw. */
+	newBytes: number;
+}
+
+/** The message sent while a job that left the foreground early still runs. */
+export function progressMessage(job: Job, point: ProgressPoint): string {
+	const timeoutS = job.timeoutS ?? point.ageS;
+	const first = point.final
+		? `Job ${job.id} reached its ${timeoutS}-second timeout and keeps running: ${commandSummary(job.command)}`
+		: `Job ${job.id} is still running after ${formatSeconds(point.ageS)} (timeout ${formatSeconds(timeoutS)}): ${commandSummary(job.command)}`;
+	const since = point.sinceProgress ? "the previous progress message" : "the bash result";
+	const amount = point.newBytes > 0 ? formatSize(point.newBytes) : "none";
+	return [first, `New output since ${since}: ${amount}`, tailBlock(job, PROGRESS_TAIL_LINES, PROGRESS_TAIL_BYTES)].join(
+		"\n",
+	);
 }
 
 function statusBlock(job: Job): string {

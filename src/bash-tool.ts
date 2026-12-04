@@ -15,7 +15,7 @@ import {
 	getShellConfig,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { resolveCallTimeout, type SmartTimeoutsConfig } from "./config.ts";
+import { progressAvailable, progressInterval, resolveCallTimeout, type SmartTimeoutsConfig } from "./config.ts";
 import type { Job, JobManager, JobOrigin } from "./jobs.ts";
 import { formatSeconds } from "./text.ts";
 
@@ -35,6 +35,8 @@ export interface BashToolDeps {
 	cwd: string;
 	getConfig: () => SmartTimeoutsConfig;
 	getManager: () => JobManager;
+	/** Pi's ctx.mode from session_start; undefined before it. */
+	getMode: () => string | undefined;
 }
 
 interface CallState {
@@ -45,17 +47,23 @@ interface CallState {
 /** Retry delay when the timeout hits a shell that exited while its process group still writes. */
 const DRAIN_RETRY_MS = 250;
 
-function timeoutSentence(config: SmartTimeoutsConfig): string {
+function progressSentence(config: SmartTimeoutsConfig): string {
+	const every = formatSeconds(config.progressS ?? 0);
+	return `With a timeout above ${formatSeconds(config.progressAfterS)}, a command still running after ${every} continues as a background job, and a progress message arrives every ${every} until its timeout.`;
+}
+
+function timeoutSentence(config: SmartTimeoutsConfig, mode: string | undefined): string {
 	return [
 		`Optionally provide a timeout in seconds (default ${config.defaultTimeoutS}, maximum ${config.maxTimeoutS}).`,
 		"A command still running at its timeout continues as a background job.",
+		...(progressAvailable(config, mode) ? [progressSentence(config)] : []),
 		"Set run_in_background to start the command as a background job at once.",
 		"A message arrives when a background job exits.",
 	].join(" ");
 }
 
-export function bashDescription(baseDescription: string, config: SmartTimeoutsConfig): string {
-	const sentence = timeoutSentence(config);
+export function bashDescription(baseDescription: string, config: SmartTimeoutsConfig, mode?: string): string {
+	const sentence = timeoutSentence(config, mode);
 	return baseDescription.includes(PI_TIMEOUT_SENTENCE)
 		? baseDescription.replace(PI_TIMEOUT_SENTENCE, sentence)
 		: `${baseDescription.trimEnd()} ${sentence}`;
@@ -93,6 +101,7 @@ function readShellSettings(pi: ExtensionAPI): { shellPath?: string; commandPrefi
 function createOperations(options: {
 	manager: JobManager;
 	config: SmartTimeoutsConfig;
+	mode: string | undefined;
 	shellPath: string | undefined;
 	background: boolean;
 	command: string;
@@ -102,6 +111,7 @@ function createOperations(options: {
 		exec: async (command, cwd, { onData, signal, env, timeout }) => {
 			// Validated here, where Pi's own operations validate it, so errors surface the same way.
 			const timeoutS = options.background ? undefined : resolveCallTimeout(timeout, options.config);
+			const progressS = timeoutS === undefined ? undefined : progressInterval(timeoutS, options.config, options.mode);
 			if (signal?.aborted) throw new Error("aborted");
 			const shell = getShellConfig(options.shellPath);
 			try {
@@ -113,10 +123,12 @@ function createOperations(options: {
 			await proc.spawned;
 			return new Promise<{ exitCode: number | null }>((resolve, reject) => {
 				let settled = false;
-				let timer: NodeJS.Timeout | undefined;
+				let waitTimer: NodeJS.Timeout | undefined;
+				let drainTimer: NodeJS.Timeout | undefined;
 				const onAbort = () => proc.signal("SIGKILL");
 				const cleanup = () => {
-					if (timer) clearTimeout(timer);
+					if (waitTimer) clearTimeout(waitTimer);
+					if (drainTimer) clearTimeout(drainTimer);
 					signal?.removeEventListener("abort", onAbort);
 				};
 				const toBackground = (origin: JobOrigin, draining = false) => {
@@ -124,12 +136,14 @@ function createOperations(options: {
 					// The shell exited and its output is draining: give the drain a moment. A process
 					// group that keeps writing after that becomes a job like any other command.
 					if (proc.exitSeen && !draining) {
-						timer = setTimeout(() => toBackground(origin, true), DRAIN_RETRY_MS);
+						drainTimer = setTimeout(() => toBackground(origin, true), DRAIN_RETRY_MS);
+						drainTimer.unref?.();
 						return;
 					}
 					settled = true;
 					cleanup();
-					options.state.job = options.manager.background(proc, origin, options.command, timeoutS);
+					const jobProgressS = origin === "progress" ? progressS : undefined;
+					options.state.job = options.manager.background(proc, origin, options.command, timeoutS, jobProgressS);
 					options.state.forwardedBytes = proc.forwardedBytes;
 					resolve({ exitCode: 0 });
 				};
@@ -145,22 +159,33 @@ function createOperations(options: {
 					if (signal.aborted) onAbort();
 					else signal.addEventListener("abort", onAbort, { once: true });
 				}
-				if (options.background) toBackground("background");
-				else timer = setTimeout(() => toBackground("timeout"), (timeoutS ?? 0) * 1000);
+				if (options.background) {
+					toBackground("background");
+					return;
+				}
+				const origin: JobOrigin = progressS === undefined ? "timeout" : "progress";
+				waitTimer = setTimeout(() => toBackground(origin), (progressS ?? timeoutS ?? 0) * 1000);
+				waitTimer.unref?.();
 			});
 		},
 	};
 }
 
+function firstNoticeSentence(job: Job): string {
+	const after = job.origin === "progress" ? job.progressS : job.origin === "timeout" ? job.timeoutS : undefined;
+	return after === undefined
+		? `Command started as background job ${job.id}.`
+		: `Command still running after ${formatSeconds(after)}. It continues as background job ${job.id}.`;
+}
+
 export function backgroundNotice(job: Job): string {
-	const lines =
-		job.origin === "timeout" && job.timeoutS !== undefined
-			? [
-					`Command still running after ${formatSeconds(job.timeoutS)}. It continues as background job ${job.id}.`,
-				]
-			: [`Command started as background job ${job.id}.`];
-	lines.push(`Job output file: ${job.outputPath}`);
+	const lines = [firstNoticeSentence(job), `Job output file: ${job.outputPath}`];
 	if (job.outputError) lines.push(`Job output file error: ${job.outputError}`);
+	if (job.origin === "progress" && job.progressS !== undefined && job.timeoutS !== undefined) {
+		lines.push(
+			`A progress message arrives every ${formatSeconds(job.progressS)} until the job reaches its ${job.timeoutS}-second timeout.`,
+		);
+	}
 	lines.push(STILL_RUNNING_SENTENCE);
 	return lines.join("\n");
 }
@@ -186,6 +211,7 @@ function toBackgroundResult(result: BashResult, job: Job, forwardedBytes: number
 export function createSmartBashTool(deps: BashToolDeps) {
 	const base = createBashToolDefinition(deps.cwd);
 	const config = deps.getConfig();
+	const mode = deps.getMode();
 	const baseOutput = base.outputSchema as { properties?: Record<string, unknown> } | undefined;
 	const parameters = Type.Object({
 		command: base.parameters.properties.command,
@@ -208,7 +234,7 @@ export function createSmartBashTool(deps: BashToolDeps) {
 	return {
 		name: "bash",
 		label: base.label,
-		description: bashDescription(base.description, config),
+		description: bashDescription(base.description, config, mode),
 		promptSnippet: base.promptSnippet,
 		promptGuidelines: [...(base.promptGuidelines ?? []), ...BASH_GUIDELINES],
 		parameters,
@@ -229,6 +255,7 @@ export function createSmartBashTool(deps: BashToolDeps) {
 				operations: createOperations({
 					manager: deps.getManager(),
 					config: deps.getConfig(),
+					mode: deps.getMode(),
 					shellPath: settings.shellPath,
 					background,
 					command: params.command,

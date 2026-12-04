@@ -25,7 +25,7 @@ export interface ProcessResult {
 }
 
 export type JobState = "running" | "exited" | "killed";
-export type JobOrigin = "timeout" | "background";
+export type JobOrigin = "timeout" | "progress" | "background";
 
 export interface Job {
 	id: string;
@@ -34,9 +34,16 @@ export interface Job {
 	cwd: string;
 	pid: number | undefined;
 	origin: JobOrigin;
-	/** Foreground timeout that sent the command to the background, in seconds. */
+	/**
+	 * The call's resolved timeout in seconds. For origin "timeout" it sent the command to the
+	 * background; for origin "progress" it ends the progress messages.
+	 */
 	timeoutS?: number;
+	/** Progress message interval in seconds (origin "progress"). */
+	progressS?: number;
 	startedAt: number;
+	/** performance.now() at spawn, for schedules that must not follow wall-clock jumps. */
+	startedAtMono: number;
 	backgroundedAt: number;
 	endedAt?: number;
 	exitCode?: number;
@@ -214,6 +221,7 @@ export class ShellProcess {
 	readonly command: string;
 	readonly cwd: string;
 	readonly startedAt = Date.now();
+	readonly startedAtMono = performance.now();
 	readonly child: ChildProcess;
 	/** Resolves once the shell started; rejects with the spawn error. */
 	readonly spawned: Promise<void>;
@@ -360,6 +368,10 @@ export class ShellProcess {
 
 export interface JobManagerOptions {
 	onJobExit: (job: Job) => void;
+	/** Called when a command becomes a job. */
+	onJobStart?: (job: Job) => void;
+	/** Called when a job settles: exit, kill or shutdown. */
+	onJobEnd?: (job: Job) => void;
 	onChange?: () => void;
 	outputDir?: string;
 }
@@ -391,7 +403,7 @@ export class JobManager {
 	}
 
 	/** Turn a running foreground process into a job. Callers check `proc.running` and `exitSeen`. */
-	background(proc: ShellProcess, origin: JobOrigin, command: string, timeoutS?: number): Job {
+	background(proc: ShellProcess, origin: JobOrigin, command: string, timeoutS?: number, progressS?: number): Job {
 		if (!proc.running) throw new Error("The command already finished");
 		proc.stopForwarding();
 		const outputPath = proc.sink.open();
@@ -402,7 +414,9 @@ export class JobManager {
 			pid: proc.pid,
 			origin,
 			timeoutS,
+			progressS,
 			startedAt: proc.startedAt,
+			startedAtMono: proc.startedAtMono,
 			backgroundedAt: Date.now(),
 			state: "running",
 			outputPath,
@@ -411,6 +425,7 @@ export class JobManager {
 			process: proc,
 		};
 		this.jobs.set(job.id, job);
+		this.options.onJobStart?.(job);
 		this.options.onChange?.();
 		return job;
 	}
@@ -465,6 +480,7 @@ export class JobManager {
 		}
 		if (job.state !== "running") return;
 		this.settleJob(job, proc);
+		this.options.onJobEnd?.(job);
 		this.options.onChange?.();
 		if (!job.killRequested && !this.disposed) this.options.onJobExit(job);
 	}

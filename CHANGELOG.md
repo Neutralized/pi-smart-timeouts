@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- Early return with progress messages: in the TUI and RPC mode, a foreground `bash` command whose timeout is above 180 s returns after 60 s if it is still running and continues as a background job. Until its timeout, a progress message every 60 s (new output size and the last 5 lines) wakes the model; one last message arrives at the timeout, and the exit message follows as before.
+- `--smart-timeouts-progress` / `PI_SMART_TIMEOUTS_PROGRESS_S` (interval, default 60, `0` or `off` disables) and `--smart-timeouts-progress-after` / `PI_SMART_TIMEOUTS_PROGRESS_AFTER_S` (threshold, default 180).
+- The `bash` description names the progress behaviour when it applies.
+
+### Changed
+
+- Exit messages carry `details.kind: "exit"`; progress messages `kind: "progress"` and `seq`. Delivery tracking and the context deduplication use one key per message instead of one per job, so progress messages and the exit message of a job are kept side by side.
+- Escape no longer stops a command after its early return; use `job_kill`.
+
 ## [0.1.1] - 2026-12-04
 
 ### Added

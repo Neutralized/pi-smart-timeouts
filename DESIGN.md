@@ -141,11 +141,11 @@ This package delegates all output handling to Pi's own bash definition; how the 
 
 | File | Role |
 |---|---|
-| `src/index.ts` | Extension factory: flags, tool registration, lifecycle, exit notifications, status line |
-| `src/config.ts` | Default/max timeout from flags > env > built-in, validation, timeout resolution |
+| `src/index.ts` | Extension factory: flags, tool registration, lifecycle, exit and progress notifications, status line |
+| `src/config.ts` | Timeout and progress settings from flags > env > built-in, validation, timeout resolution, progress scope |
 | `src/jobs.ts` | `ShellProcess` (spawn, output sink, drain), `JobManager` (jobs, kill, shutdown) |
 | `src/bash-tool.ts` | The `bash` override: custom `BashOperations`, background result |
-| `src/job-tools.ts` | `job_output`, `job_status`, `job_kill`, the exit message text |
+| `src/job-tools.ts` | `job_output`, `job_status`, `job_kill`, the exit and progress message texts |
 | `src/text.ts` | Durations, exit descriptions, UTF-8 safe file reads |
 | `test/` | node:test suite against Pi's real modules (`register.mjs` maps the host imports); `smoke/` drives the installed `pi` with a scripted faux model |
 
@@ -168,6 +168,8 @@ This package delegates all output handling to Pi's own bash definition; how the 
    patches `structuredContent` (`exit_code: -1`, `job_id`, `job_output_path`).
 7. Abort (Escape) during the foreground phase kills the tree and Pi throws `Command aborted`,
    as before (SIGSTOP before SIGKILL on macOS, like Pi).
+8. A command in progress scope (next section) waits in the foreground for the progress interval
+   instead of its timeout, then takes the same path as step 6 with origin `"progress"`.
 
 ### Job exit
 
@@ -185,6 +187,60 @@ This package delegates all output handling to Pi's own bash definition; how the 
   `session_compact_failed` arrives, or when `ctx.isIdle()` turns true (250 ms poll).
 - Jobs killed by `job_kill` or by shutdown send no message.
 
+### Early return and progress messages (0.2.0)
+
+Scope: a foreground call (no `run_in_background`) whose resolved timeout T (explicit or default,
+after the cap) is above `progressAfterS` (180) and above `progressS` (60), while Pi's `ctx.mode`
+is `"tui"` or `"rpc"` (`docs/extensions.md:1169-1171`, `dist/core/extensions/types.d.ts:231-236`).
+The mode is stored at `session_start` and read through a getter by the bash tool. Print and JSON
+mode exit after the last prompt and kill running jobs, so there everything stays as in 0.1.
+
+- The foreground wait is `progressS`. Then the command becomes a job through the same
+  `toBackground` path (drain retry included), origin `"progress"`; the job keeps `timeoutS = T`
+  and gets `progressS`. The tool result names the interval and T before the usual last sentence.
+- `createOperations` keeps two timer handles (foreground wait, drain retry), both cleared in
+  `cleanup` and both `unref()`'d.
+- Ticks are due at job age 2·progressS, 3·progressS, … while below T, plus one final tick at
+  exactly T; nothing after T. Each tick is a `setTimeout` computed from the `performance.now()`
+  value `ShellProcess` records at spawn (`Job.startedAtMono`), so delays do not add up and
+  wall-clock jumps (WSL2 time sync), also during the foreground wait, do not shift ticks. A tick
+  sends only while the job runs and no kill was requested. A job whose shell exited while its
+  process group keeps writing is still running and gets its progress messages; a real exit
+  settles the job and `onJobEnd` stops the ticks.
+- Text: `Job <id> is still running after <age> (timeout <T>): <command>`, or at T
+  `Job <id> reached its <T>-second timeout and keeps running: <command>`; then
+  `New output since the bash result | the previous progress message: none | <size>` and the last
+  5 lines (max 1 KB). New output = file size now minus the size at the last progress message
+  whose `message_end` was seen (start: the size at the early return), so "the previous progress
+  message" is always one the model saw; until one was seen the text says "the bash result".
+- Delivery: like the exit message, `sendMessage(notice, { triggerTurn: true, deliverAs: "steer" })`.
+  Idle → a new run (`agent-session.js:1883-1888`); busy → steered in before the next model call
+  (`agent-session.js:1875-1881`, `pi-agent-core/dist/agent-loop.js:115-127, 189-192`, which also
+  emits its `message_end`); during `agent_settled` handlers the send is deferred
+  (`agent-session.js:1884-1886`). Every progress message therefore costs one model call.
+- `details` gain `kind` (`"exit"` | `"progress"`) and `seq` (progress, 1-based). One
+  `noticeKey(details)` is used for the undelivered map, `message_end`, `agent_settled` and the
+  `context` handler: `<jobId>:exit` for `kind: "exit"` or no kind (sessions from 0.1.x),
+  `<jobId>:progress:<seq>` for progress.
+- No pile-up: while the previous progress message of a job is undelivered, the job's tick sends
+  nothing; the final tick at T is sent regardless. Every `agent_settled` (aborted or not) drops
+  undelivered progress entries, so a lost or failed send cannot block a job's ticks for good; the
+  output baseline stays at the last message the model saw. An aborted settle re-parks undelivered
+  steered exit messages only (as in 0.1).
+- `context` deduplicates by the full key and nothing else. Progress messages the model has seen
+  stay in the context: removing them would change the prompt prefix and invalidate the server's
+  prefix cache for the rest of the conversation.
+- Compaction: `deliver()` holds at most one progress message per job; a newer one replaces the
+  held one and keeps its `seq`. `flushHeld` drops held progress messages of
+  jobs that are no longer running; held exit messages are always sent.
+- Timer lifetime: `JobManager` calls `onJobStart(job)` when a command becomes a job and
+  `onJobEnd(job)` on every settle (exit, kill, shutdown; `onJobExit` still skips killed jobs).
+  `onJobEnd` clears the job's progress timer; `session_shutdown` clears all progress timers before
+  `manager.shutdown`. A progress message already handed to Pi before a `job_kill` stays in Pi's
+  queue and reaches the model.
+- Escape after the early return no longer stops the command, which is a job by then; `job_kill`
+  stops it.
+
 ### Tools
 
 - `bash`: Pi's schema plus `run_in_background` (boolean, optional); `timeout` keeps seconds.
@@ -200,12 +256,14 @@ This package delegates all output handling to Pi's own bash definition; how the 
 |---|---|---|---|
 | Default timeout (s) | `--smart-timeouts-default` | `PI_SMART_TIMEOUTS_DEFAULT_S` | 120 |
 | Maximum timeout (s) | `--smart-timeouts-max` | `PI_SMART_TIMEOUTS_MAX_S` | 600 |
+| Progress interval (s); `0`/`off` = off | `--smart-timeouts-progress` | `PI_SMART_TIMEOUTS_PROGRESS_S` | 60 |
+| Progress threshold (s) | `--smart-timeouts-progress-after` | `PI_SMART_TIMEOUTS_PROGRESS_AFTER_S` | 180 |
 
 Flag beats env beats default. Invalid values produce a warning and fall through. A default
 above the max is lowered to the max. Values are capped at Node's timer limit (2147483.647 s).
 Flags are only readable from `session_start`, so the tools are registered in the factory with
-env values and registered again at `session_start` when flags change the numbers in the
-descriptions.
+env values and registered again at `session_start` when flags or the mode change the
+description (the progress clause depends on both).
 
 ### Shutdown
 
@@ -222,11 +280,19 @@ Positive imperatives, one meaning per sentence, no reasons. Guidelines added to 
 - `End your turn to wait for a background job.`
 - `Kill a background job with job_kill as soon as you no longer need its result.`
 
+The timeout sentence of the `bash` description gains, when progress messages are on, the mode
+is TUI or RPC and the maximum timeout is in progress scope:
+`With a timeout above 180 seconds, a command still running after 60 seconds continues as a
+background job, and a progress message arrives every 60 seconds until its timeout.`
+(numbers from the configuration).
+
 ### Limits (documented in README)
 
 - Processes that leave the process group (`setsid`, daemons) are not killed.
 - SIGKILL of Pi itself, or SIGINT in print mode (Pi has no SIGINT handler there), leaves jobs running.
 - In print/JSON mode Pi exits after the last prompt; running jobs are killed then.
+- Escape after a command's early return does not stop it; `job_kill` does.
+- A steered progress message cannot be taken back after a `job_kill`.
 - `structuredContent.exit_code` is `-1` for a backgrounded call; codemode scripts must check `job_id`.
 - Job files stay in the temp directory, like Pi's own `pi-bash-*` files.
 - Windows code paths mirror Pi's but are untested.

@@ -11,6 +11,11 @@ tool call returns at once, and a message enters the conversation when the job ex
 - At the timeout the command is **not killed**. It continues as a background job and the call
   returns with the output so far, a job id, the path of a file that keeps receiving the job's
   output, and the sentence "The job keeps running, and a message arrives when it exits."
+- A command with a timeout above **180 s** (explicit or the default) returns after **60 s** if it
+  is still running, and continues as a background job. Until its timeout, a progress message with
+  the new output size and the last 5 lines arrives every 60 s and wakes the model. At the timeout
+  one last progress message arrives; the job keeps running and the exit message follows as usual.
+  This applies in the TUI and in RPC mode; print and JSON mode keep the plain timeout.
 - `run_in_background: true` starts a command as a job immediately (servers, watchers, long builds).
 - When a job exits, a message with the job id, command, exit code, run time and the last 20 lines
   of output is added to the conversation. If Pi is idle, the message starts a new turn. If Pi is
@@ -28,6 +33,7 @@ tool call returns at once, and a message enters the conversation when the job ex
 | Default timeout | none, waits forever | 120 s | 120 s |
 | Cap on `timeout` | ~24.8 days | 600 s | 600 s |
 | At the timeout | kills the process tree | kills the process tree (Pi's behaviour) | keeps it running as a job |
+| Long timeouts | block until done | block until the timeout | job after 60 s, progress message every 60 s |
 | Start in background | no | no | `run_in_background` |
 | Notification on exit | no | no | message, starts a turn when idle |
 | Job output / status / kill | no | no | `job_output`, `job_status`, `job_kill` |
@@ -62,6 +68,30 @@ Job output file: /tmp/pi-job-bg-3f9a1c-5aa37445.log
 The job keeps running, and a message arrives when it exits.
 ```
 
+A command with a timeout above 180 s that is still running after 60 s (here `timeout: 600`):
+
+```text
+Compiling crate 1/240
+
+
+Command still running after 60 seconds. It continues as background job bg-7c21d0.
+Job output file: /tmp/pi-job-bg-7c21d0-0b9e4f12.log
+A progress message arrives every 60 seconds until the job reaches its 600-second timeout.
+The job keeps running, and a message arrives when it exits.
+```
+
+A progress message, every 60 s until the timeout:
+
+```text
+Job bg-7c21d0 is still running after 120 seconds (timeout 600 seconds): cargo build --release
+New output since the bash result: 3.1KB
+Last 5 lines:
+...
+```
+
+Later messages count the new output "since the previous progress message". The message at the
+timeout starts with `Job bg-7c21d0 reached its 600-second timeout and keeps running: ...`.
+
 The message when it exits:
 
 ```text
@@ -72,7 +102,17 @@ Last 20 lines:
 ...
 ```
 
-In the TUI the message appears as a `[pi-smart-timeouts]` block.
+In the TUI the messages appear as `[pi-smart-timeouts]` blocks.
+
+When progress messages are on, the `bash` description also says: "With a timeout above 180
+seconds, a command still running after 60 seconds continues as a background job, and a progress
+message arrives every 60 seconds until its timeout." (numbers from the configuration).
+
+### Cost
+
+Every progress message wakes the model, so a long command costs up to T/60 extra turns (T = its
+timeout in seconds; 9 for the 600 s maximum) on top of the exit message. Set
+`PI_SMART_TIMEOUTS_PROGRESS_S=off` to turn progress messages off, or raise the interval.
 
 ## Tools
 
@@ -89,9 +129,13 @@ In the TUI the message appears as a `[pi-smart-timeouts]` block.
 |---|---|---|---|
 | Default timeout (s) | `--smart-timeouts-default <s>` | `PI_SMART_TIMEOUTS_DEFAULT_S` | 120 |
 | Maximum timeout (s) | `--smart-timeouts-max <s>` | `PI_SMART_TIMEOUTS_MAX_S` | 600 |
+| Progress interval (s); `0` or `off` disables | `--smart-timeouts-progress <s>` | `PI_SMART_TIMEOUTS_PROGRESS_S` | 60 |
+| Progress threshold (s) | `--smart-timeouts-progress-after <s>` | `PI_SMART_TIMEOUTS_PROGRESS_AFTER_S` | 180 |
 
 The flag wins over the environment variable, which wins over the default. Invalid values are
 reported as a warning and ignored. A default above the maximum is lowered to the maximum.
+Progress messages apply to a foreground command whose timeout is above the threshold and above
+the interval.
 
 ```bash
 PI_SMART_TIMEOUTS_DEFAULT_S=60 pi
@@ -125,7 +169,14 @@ pi --smart-timeouts-default 300 --smart-timeouts-max 1800
 - In print and JSON mode Pi exits after the last prompt; jobs still running then are killed.
   Exits that happen during the run are delivered.
 - Pressing Escape in the TUI clears Pi's message queue. An exit message caught in it is
-  re-queued and reaches the model with the next prompt.
+  re-queued and reaches the model with the next prompt. A progress message caught in it is
+  dropped; the next one follows at its interval.
+- Escape stops a command only while the call waits in the foreground. After the early return
+  (60 s) the command is a job; the model stops it with `job_kill`.
+- A progress message already handed to Pi before a `job_kill` still reaches the model.
+- While a progress message of a job is still undelivered (Pi is busy and has not made its next
+  model call), that job's next interval sends nothing; its output counts in the next message.
+  The message at the timeout is always sent.
 - Job output files stay in the system temp directory, like Pi's own `pi-bash-*.log` files.
 - Jobs live in memory. They do not survive a restart, `/reload` or a session switch.
 - Windows code paths mirror Pi's (`taskkill /T /F`) but are untested.

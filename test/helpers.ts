@@ -3,7 +3,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSmartTimeouts } from "../src/index.ts";
+import { createSmartTimeouts, type SmartTimeoutsProbe } from "../src/index.ts";
 
 export interface SentMessage {
 	message: { customType: string; content: string; display: boolean; details: Record<string, unknown> };
@@ -22,6 +22,8 @@ export interface Harness {
 	ctx: Record<string, unknown>;
 	/** What ctx.isIdle() returns. */
 	idle: boolean;
+	/** Internal state of the extension instance. */
+	probe: SmartTimeoutsProbe;
 	tool(name: string): AnyTool;
 	bash(params: Record<string, unknown>, signal?: AbortSignal): Promise<any>;
 	call(name: string, params: Record<string, unknown>): Promise<any>;
@@ -36,6 +38,10 @@ export interface HarnessOptions {
 	env?: Record<string, string | undefined>;
 	flags?: Record<string, string | boolean>;
 	settings?: Record<string, unknown>;
+	/** Pi's ctx.mode. Default "tui". */
+	mode?: string;
+	/** Emit message_end for every sent message, as Pi does once it delivers one. Default false. */
+	autoMessageEnd?: boolean;
 }
 
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
@@ -67,6 +73,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		sendMessage(message: SentMessage["message"], sendOptions: SentMessage["options"]) {
 			const sent = { message, options: sendOptions };
 			messages.push(sent);
+			if (options.autoMessageEnd) setImmediate(() => void emit("message_end", { message: { role: "custom", ...message } }));
 			for (const waiter of [...waiters]) {
 				if (waiter.predicate(sent)) {
 					waiters.splice(waiters.indexOf(waiter), 1);
@@ -86,6 +93,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const state = { idle: true };
 	const ctx: Record<string, unknown> = {
 		cwd: dir,
+		mode: options.mode ?? "tui",
 		hasUI: false,
 		isIdle: () => state.idle,
 		ui,
@@ -94,7 +102,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		thinkingLevel: undefined,
 	};
 
-	createSmartTimeouts({ outputDir: dir, env: options.env ?? {} })(pi as never);
+	let probe: SmartTimeoutsProbe | undefined;
+	createSmartTimeouts({ outputDir: dir, env: options.env ?? {}, probe: (p) => (probe = p) })(pi as never);
 
 	const emit = async (event: string, payload: Record<string, unknown>) => {
 		for (const handler of handlers.get(event) ?? []) await handler({ type: event, ...payload }, ctx);
@@ -114,6 +123,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		set idle(value: boolean) {
 			state.idle = value;
 		},
+		probe: probe as SmartTimeoutsProbe,
 		dir,
 		tools,
 		messages,
@@ -155,6 +165,50 @@ export function textOf(result: { content: Array<{ type: string; text?: string }>
 	return result.content.map((part) => part.text ?? "").join("");
 }
 
+/**
+ * Tracks timers started through the global setTimeout until `restore()`. Unref'd timers do not
+ * show in process.getActiveResourcesInfo(), so this is how a test sees them.
+ */
+export function trackTimers() {
+	const realSet = globalThis.setTimeout;
+	const realClear = globalThis.clearTimeout;
+	const live = new Map<unknown, number>();
+	globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+		const timer = realSet(
+			(...callArgs: unknown[]) => {
+				live.delete(timer);
+				fn(...callArgs);
+			},
+			ms,
+			...args,
+		);
+		live.set(timer, ms ?? 0);
+		return timer;
+	}) as typeof setTimeout;
+	globalThis.clearTimeout = ((timer: NodeJS.Timeout | undefined) => {
+		live.delete(timer);
+		realClear(timer);
+	}) as typeof clearTimeout;
+	return {
+		/** Pending timers with a delay of at least `minMs`. */
+		pending: (minMs: number) => [...live.values()].filter((ms) => ms >= minMs).length,
+		restore() {
+			globalThis.setTimeout = realSet;
+			globalThis.clearTimeout = realClear;
+		},
+	};
+}
+
+/** Predicate for the exit message of one job (0.1.x notices have no kind). */
+export function exitOf(jobId: string) {
+	return (m: SentMessage) => m.message.details.jobId === jobId && (m.message.details.kind ?? "exit") === "exit";
+}
+
+/** Predicate for the progress messages of one job. */
+export function progressOf(jobId: string) {
+	return (m: SentMessage) => m.message.details.jobId === jobId && m.message.details.kind === "progress";
+}
+
 export function isAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
@@ -165,8 +219,8 @@ export function isAlive(pid: number): boolean {
 }
 
 export async function waitFor(condition: () => boolean, timeoutMs = 5000, intervalMs = 25): Promise<boolean> {
-	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
+	const deadline = performance.now() + timeoutMs;
+	while (performance.now() < deadline) {
 		if (condition()) return true;
 		await new Promise((resolve) => setTimeout(resolve, intervalMs));
 	}

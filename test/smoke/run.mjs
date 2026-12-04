@@ -52,10 +52,10 @@ function sleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function startPi(args, scenario, stdin) {
+function startPi(args, scenario, stdin, extraEnv = {}) {
 	const child = spawn("pi", [...args], {
 		cwd: root,
-		env: { ...env, SMOKE_SCENARIO: scenario },
+		env: { ...env, ...extraEnv, SMOKE_SCENARIO: scenario },
 		stdio: [stdin, "pipe", "pipe"],
 	});
 	const killer = setTimeout(() => {
@@ -94,8 +94,8 @@ async function busyScenario() {
 	return "busy: job exit message steered in between the second tool result and the third model call";
 }
 
-async function idleScenario() {
-	const pi = startPi(["--mode", "rpc", ...piArgs], "idle", "pipe");
+/** JSON event stream of a pi started in RPC mode. */
+function rpcSession(pi) {
 	const events = [];
 	const waiters = [];
 	let buffer = "";
@@ -135,6 +135,12 @@ async function idleScenario() {
 	const assistantText = (prefix) => (event) =>
 		event.type === "message_end" && event.message?.role === "assistant" && textOf(event.message).startsWith(prefix);
 	const send = (command) => pi.child.stdin.write(`${JSON.stringify(command)}\n`);
+	return { events, waitFor, textOf, assistantText, send };
+}
+
+async function idleScenario() {
+	const pi = startPi(["--mode", "rpc", ...piArgs], "idle", "pipe");
+	const { events, waitFor, textOf, assistantText, send } = rpcSession(pi);
 
 	send({ id: "1", type: "prompt", message: "go" });
 	await waitFor(assistantText("WAITING"));
@@ -172,9 +178,37 @@ async function idleScenario() {
 	return `idle: exit message started a new run; shutdown (stdin closed, exit ${code}) killed job pid ${pid}`;
 }
 
+async function progressScenario() {
+	const pi = startPi(["--mode", "rpc", ...piArgs], "progress", "pipe", {
+		PI_SMART_TIMEOUTS_PROGRESS_S: "1",
+		PI_SMART_TIMEOUTS_PROGRESS_AFTER_S: "1",
+	});
+	const { waitFor, textOf, assistantText, send } = rpcSession(pi);
+	send({ id: "1", type: "prompt", message: "go" });
+	const reportEvent = await waitFor(assistantText("SMOKE-PROGRESS"));
+	const report = parseReport(textOf(reportEvent.message), "SMOKE-PROGRESS");
+	assert.match(report.toolResults[0], /^first\n[\s\S]*Command still running after 1 second\. It continues as background job bg-/);
+	assert.match(
+		report.toolResults[0],
+		/\nA progress message arrives every 1 second until the job reaches its 2\.5-second timeout\.\nThe job keeps running, and a message arrives when it exits\.$/,
+	);
+	assert.equal(report.progressMessages.length, 2, JSON.stringify(report));
+	assert.match(report.progressMessages[0], /^Job bg-[0-9a-f]{6} is still running after 2 seconds \(timeout 2\.5 seconds\): echo first/);
+	assert.match(report.progressMessages[0], /\nNew output since the bash result: none\nLast line:\nfirst$/);
+	assert.match(report.progressMessages[1], /^Job bg-[0-9a-f]{6} reached its 2\.5-second timeout and keeps running: /);
+	assert.equal(report.exitMessages.length, 1);
+	assert.match(report.exitMessages[0], /exited with code 0 after .*\n[\s\S]*Last 2 lines:\nfirst\nsecond/);
+	// Each progress message got its own model call ("NOTED") before the exit message arrived.
+	assert.deepEqual(report.order, ["user", "assistant", "toolResult", "assistant", "user", "assistant", "user", "assistant", "user"]);
+	pi.child.stdin.end();
+	const code = await pi.exited;
+	return `progress: early return after 1 s, 2 progress messages woke the model, then the exit message (exit ${code})`;
+}
+
 try {
 	console.log(await busyScenario());
 	console.log(await idleScenario());
+	console.log(await progressScenario());
 	console.log("smoke tests passed");
 } finally {
 	rmSync(work, { recursive: true, force: true });
